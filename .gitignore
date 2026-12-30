@@ -14,3 +14,7 @@ plan/
 /.nightly-input
 /craft-i18n
 __pycache__/
+
+# UOS 20 build work directories
+/src/
+/out/

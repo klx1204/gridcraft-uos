@@ -1,0 +1,184 @@
+diff --git a/apps/gridcraft/src/graphics.rs b/apps/gridcraft/src/graphics.rs
+index 93ec2e4c..31a13125 100644
+--- a/apps/gridcraft/src/graphics.rs
++++ b/apps/gridcraft/src/graphics.rs
+@@ -10,8 +10,10 @@
+ //! [`dx12_compiler`].
+ 
+ // On macOS only the indirect-validation items are used outside tests; on Windows the other way
+-// round, so those two carry their own `allow`.
+-#![cfg_attr(target_os = "macos", allow(dead_code))]
++// round, so those two carry their own `allow`. Linux adds the UOS 20 GL-only configuration below.
++#![cfg_attr(not(target_os = "windows"), allow(dead_code))]
++
++use std::sync::Arc;
+ 
+ use eframe::{
+     NativeOptions,
+@@ -118,6 +120,44 @@ pub fn configure_backends(options: &mut NativeOptions, backends: Backends) {
+     }
+ }
+ 
++/// UOS 20 (aarch64, Mali libmali): keep egui's device request inside what the Mali GL/EGL
++/// adapter reports, and never let wgpu fall back to a software adapter (llvmpipe/swrast).
++#[cfg(target_os = "linux")]
++pub fn configure_uos_graphics(options: &mut NativeOptions) {
++    if let WgpuSetup::CreateNew(create) = &mut options.wgpu_options.wgpu_setup {
++        let requested_device = Arc::clone(&create.device_descriptor);
++        create.device_descriptor = Arc::new(move |adapter: &eframe::wgpu::Adapter| {
++            let mut descriptor = requested_device(adapter);
++            descriptor.required_limits = descriptor
++                .required_limits
++                .using_resolution(adapter.limits())
++                .using_alignment(adapter.limits())
++                .or_worse_values_from(&adapter.limits());
++            descriptor
++        });
++        create.native_adapter_selector = Some(Arc::new(select_hardware_adapter));
++    }
++}
++
++/// The adapter selector for UOS 20: a hardware adapter with a surface-compatible present mode,
++/// rejecting CPU adapters and adapters whose driver name says it is a software rasteriser.
++#[cfg(target_os = "linux")]
++fn select_hardware_adapter(
++    adapters: &[eframe::wgpu::Adapter],
++    surface: Option<&eframe::wgpu::Surface<'_>>,
++) -> Result<eframe::wgpu::Adapter, String> {
++    adapters
++        .iter()
++        .find(|adapter| {
++            let info = adapter.get_info();
++            let name = info.name.to_ascii_lowercase();
++            let hardware = info.device_type != DeviceType::Cpu && !name.contains("llvmpipe") && !name.contains("swrast");
++            hardware && surface.is_none_or(|surface| adapter.is_surface_supported(surface))
++        })
++        .cloned()
++        .ok_or_else(|| "UOS 20: no hardware GL/EGL adapter for this window (refusing software rendering)".to_string())
++}
++
+ /// Chooses the backends ([`choose_backends`]), applies them to `options` and returns them.
+ /// Without a `backend_override` this first probes DirectX 12 with a short-lived instance of its
+ /// own, which is dropped before eframe creates the real one.
+diff --git a/apps/gridcraft/src/main.rs b/apps/gridcraft/src/main.rs
+index 049f6b90..79e6dcd6 100644
+--- a/apps/gridcraft/src/main.rs
++++ b/apps/gridcraft/src/main.rs
+@@ -17,7 +17,7 @@ mod apple_events;
+ mod build_channel;
+ mod build_flavor;
+ mod control_server;
+-#[cfg(any(target_os = "windows", target_os = "macos", test))]
++#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos", test))]
+ mod graphics;
+ mod launch_profile;
+ mod logging;
+@@ -448,6 +448,13 @@ fn main() -> eframe::Result<()> {
+         println!("GridCraft {}", gridcraft_ui_egui::channel::version());
+         return Ok(());
+     }
++    // UOS 20: Mali EGL is only usable on the native Wayland session. X11/XWayland/GLX falls back
++    // to Mesa software rendering (swrast/llvmpipe), which this build refuses.
++    #[cfg(target_os = "linux")]
++    if std::env::var_os("WAYLAND_DISPLAY").is_none() && std::env::var_os("WAYLAND_SOCKET").is_none() {
++        eprintln!("gridcraft: UOS 20 needs a Wayland session (WAYLAND_DISPLAY/WAYLAND_SOCKET is not set); refusing X11/software rendering");
++        std::process::exit(1);
++    }
+     // The control channel is a stable-only service: a nightly window owns no port, writes no
+     // token and never inherits the stable app's `GRIDCRAFT_CONTROL_PORT`/`GRIDCRAFT_CONTROL_TOKEN`.
+     if nightly_control_refused(nightly, &args) {
+@@ -561,6 +568,16 @@ fn main() -> eframe::Result<()> {
+         let backends = graphics::configure(&mut options, backend_override);
+         (options, backends)
+     };
++    // UOS 20: Mali has no usable Vulkan driver. Render through GL/EGL (libmali) only, never a
++    // software adapter; WGPU_BACKEND still overrides the backend for troubleshooting.
++    #[cfg(target_os = "linux")]
++    let options = {
++        let mut options = options;
++        let backends = eframe::wgpu::Backends::from_env().unwrap_or(eframe::wgpu::Backends::GL);
++        graphics::configure_backends(&mut options, backends);
++        graphics::configure_uos_graphics(&mut options);
++        options
++    };
+     #[cfg(target_os = "windows")]
+     let retry_options = options.clone();
+     // Registered before the event loop starts, so it catches the Finder event that launched us as
+diff --git a/crates/ui-egui/src/framework.rs b/crates/ui-egui/src/framework.rs
+index 3bcbf971..912b7f85 100644
+--- a/crates/ui-egui/src/framework.rs
++++ b/crates/ui-egui/src/framework.rs
+@@ -87,19 +87,70 @@ fn command_overrides() -> Arc<Overrides> {
+         .clone()
+ }
+ 
++/// UOS 20: DDE's system scaling lives in `com.deepin.xsettings scale-factor` (for example 1.75)
++/// while KWin's Wayland output scale stays 1.0, so winit's `native_pixels_per_point` alone leaves the
++/// interface at 100%. Read the DDE factor once and divide winit's native scale out: egui's final
++/// pixels-per-point is then `system_scale * Interface Size`, whatever scale KWin reports.
++#[cfg(target_os = "linux")]
++fn uos_system_scale() -> f32 {
++    if cfg!(test) {
++        return 1.0;
++    }
++    static SCALE: OnceLock<f32> = OnceLock::new();
++    *SCALE.get_or_init(|| {
++        for (program, args) in [
++            ("gsettings", &["get", "com.deepin.xsettings", "scale-factor"][..]),
++            ("dconf", &["read", "/com/deepin/xsettings/scale-factor"][..]),
++        ] {
++            let Ok(output) = std::process::Command::new(program).args(args).output() else {
++                continue;
++            };
++            if !output.status.success() {
++                continue;
++            }
++            let Ok(text) = std::str::from_utf8(&output.stdout) else {
++                continue;
++            };
++            let text = text.trim().trim_matches('\'');
++            if let Ok(scale) = text.parse::<f32>()
++                && scale.is_finite()
++                && (0.5..=4.0).contains(&scale)
++            {
++                return scale;
++            }
++        }
++        1.0
++    })
++}
++
++#[cfg(not(target_os = "linux"))]
++fn uos_system_scale() -> f32 {
++    1.0
++}
++
++fn interface_scale_factor(ui: &crate::UiState, ctx: &egui::Context) -> f32 {
++    let zoom = ui.zoom_factor();
++    let system = uos_system_scale();
++    if system == 1.0 {
++        return zoom;
++    }
++    let native = ctx.input(|i| i.viewport().native_pixels_per_point).unwrap_or(1.0);
++    if native.is_finite() && native > 0.0 { zoom * system / native } else { zoom }
++}
++
+ impl SheetApp {
+     /// The framework's part of `App::raw_input_hook`, once per frame before the first pass: takes what the runtime
+     /// gathered since the last frame and gives the coming passes the root values (theme mode, interface scale).
+     pub fn before_input(&mut self, ctx: &egui::Context) {
+-        embed::before_input(ctx, |output| self.frame_input(output));
++        embed::before_input(ctx, |output| self.frame_input(ctx, output));
+     }
+ 
+     /// The root values of this frame. GridCraft registers no commands with the runtime (it unbinds the framework's
+     /// quit, [`command_overrides`]) and lets it toggle no chrome, so the output carries nothing it acts on. The
+     /// interface scale is the Interface Size preference: the runtime is the one writer of egui's zoom factor.
+-    fn frame_input(&mut self, _output: FrameOutput) -> FrameInput {
++    fn frame_input(&mut self, ctx: &egui::Context, _output: FrameOutput) -> FrameInput {
+         let mode = if self.effective_dark { craft_theme::Mode::Dark } else { craft_theme::Mode::Light };
+-        let mut root = RootEnv::new().mode(mode).scale(Scale::new(self.ui.zoom_factor()));
++        let mut root = RootEnv::new().mode(mode).scale(Scale::new(interface_scale_factor(&self.ui, ctx)));
+         // GridCraft's rule for every text field, the framework's ones included (the print page's Copies): Escape
+         // leaves the field, and only the next Escape reaches the view (it closes File).
+         root.escape_leaves_fields = true;
